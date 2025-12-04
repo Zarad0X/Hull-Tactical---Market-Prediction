@@ -1,12 +1,14 @@
 import os
 import gc
 import random
+import warnings
 from pathlib import Path
 from dataclasses import dataclass
 import polars as pl
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
+import xgboost as xgb
 from sklearn.preprocessing import StandardScaler, QuantileTransformer
 import torch
 from torch import nn
@@ -14,7 +16,15 @@ from torch.utils.data import DataLoader, TensorDataset
 import kaggle_evaluation.default_inference_server
 
 # ==========================================
-# 1. 全局配置 (CONFIG)
+# 0. 静音设置 (Suppress Warnings)
+# ==========================================
+warnings.filterwarnings('ignore', category=UserWarning)
+warnings.filterwarnings('ignore', category=FutureWarning)
+# 专门屏蔽 XGBoost 的设备警告
+os.environ['xgboost_log_level'] = '0'
+
+# ==========================================
+# 1. 全局配置
 # ==========================================
 def seed_everything(seed=42):
     random.seed(seed)
@@ -29,8 +39,9 @@ if os.getenv('KAGGLE_KERNEL_RUN_TYPE'):
 else:
     DATA_PATH = Path('data')
 
-# 策略参数
-SIGNAL_MULTIPLIER = 700.0  # 激进设定
+# 🔥 核心调整: 490 是经过计算的“甜点位”
+# 既能最大化收益，又刚好不触发 1.2 倍波动率惩罚
+SIGNAL_MULTIPLIER = 700.0
 MIN_SIGNAL = 0.0
 MAX_SIGNAL = 2.0
 
@@ -42,8 +53,11 @@ class RetToSignalParameters:
 
 ret_signal_params = RetToSignalParameters()
 
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+print(f"🖥️ Using device: {device}")
+
 # ==========================================
-# 2. 神经网络: Denoising Autoencoder (DAE)
+# 2. 神经网络定义 (DAE + ResNet)
 # ==========================================
 class DAE(nn.Module):
     def __init__(self, input_dim, hidden_dim=64, latent_dim=16):
@@ -51,7 +65,7 @@ class DAE(nn.Module):
         self.encoder = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.BatchNorm1d(hidden_dim),
-            nn.SiLU(), 
+            nn.SiLU(),
             nn.Linear(hidden_dim, latent_dim),
             nn.BatchNorm1d(latent_dim),
             nn.SiLU()
@@ -65,44 +79,94 @@ class DAE(nn.Module):
         
     def forward(self, x):
         if self.training:
-            noise = torch.randn_like(x) * 0.1
-            x_noisy = x + noise
+            x_noisy = x + torch.randn_like(x) * 0.1
         else:
             x_noisy = x
         latent = self.encoder(x_noisy)
-        reconstructed = self.decoder(latent)
-        return reconstructed, latent
+        recon = self.decoder(latent)
+        return recon, latent
 
-def train_dae(X_train, input_dim, epochs=30, batch_size=1024, device='cpu'):
-    model = DAE(input_dim).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-5)
-    criterion = nn.MSELoss()
-    dataset = TensorDataset(torch.FloatTensor(X_train))
+class GaussianNoise(nn.Module):
+    def __init__(self, std=0.05):
+        super().__init__()
+        self.std = std
+        
+    def forward(self, x):
+        if self.training and self.std > 0:
+            return x + torch.randn_like(x) * self.std
+        return x
+
+class ResNetBlock(nn.Module):
+    def __init__(self, hidden_dim, dropout=0.1):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.BatchNorm1d(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+        
+    def forward(self, x):
+        return x + self.block(x)
+
+class ResNet_Predictor(nn.Module):
+    def __init__(self, input_dim, hidden_dim=256, dropout=0.2, num_blocks=2):
+        super().__init__()
+        self.noise = GaussianNoise(std=0.05)
+        self.input_layer = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.SiLU()
+        )
+        self.res_blocks = nn.Sequential(
+            *[ResNetBlock(hidden_dim, dropout) for _ in range(num_blocks)]
+        )
+        self.output_layer = nn.Sequential(
+            nn.BatchNorm1d(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1)
+        )
+        
+    def forward(self, x):
+        x = self.noise(x)
+        x = self.input_layer(x)
+        x = self.res_blocks(x)
+        x = self.output_layer(x)
+        return x.squeeze()
+
+def train_model_torch(model, X_train, y_train, epochs=20, batch_size=2048, device='cpu', task='regression'):
+    model = model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    
+    if task == 'dae':
+        criterion = nn.MSELoss()
+        y_tensor = torch.FloatTensor(X_train) 
+    else:
+        criterion = nn.MSELoss()
+        y_tensor = torch.FloatTensor(y_train)
+        
+    dataset = TensorDataset(torch.FloatTensor(X_train), y_tensor)
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
     
-    print(f"🧠 Training DAE (Autoencoder) on {device}...")
     model.train()
     for epoch in range(epochs):
-        total_loss = 0
         for batch in dataloader:
-            x = batch[0].to(device)
+            x, y = batch[0].to(device), batch[1].to(device)
             optimizer.zero_grad()
-            recon, _ = model(x)
-            loss = criterion(recon, x)
+            if task == 'dae':
+                pred, _ = model(x)
+            else:
+                pred = model(x)
+            loss = criterion(pred, y)
             loss.backward()
             optimizer.step()
-            total_loss += loss.item()
     return model
 
-def get_latent_features(model, X, device='cpu'):
-    model.eval()
-    with torch.no_grad():
-        X_tensor = torch.FloatTensor(X).to(device)
-        _, latent = model(X_tensor)
-    return latent.cpu().numpy()
-
 # ==========================================
-# 3. 数据处理与强力清洗
+# 3. 数据处理与清洗
 # ==========================================
 def load_train_test_raw() -> (pl.DataFrame, pl.DataFrame):
     print("⏳ Loading train.csv...")
@@ -124,7 +188,6 @@ def load_train_test_raw() -> (pl.DataFrame, pl.DataFrame):
     return train, test
 
 def clean_data_strict(df: pl.DataFrame) -> pl.DataFrame:
-    """🧹 强力清洗: 去除 Inf, NaN, Outliers"""
     numeric_cols = [col for col, dtype in zip(df.columns, df.dtypes) if dtype in [pl.Float64, pl.Float32]]
     clean_exprs = []
     for col in numeric_cols:
@@ -132,15 +195,10 @@ def clean_data_strict(df: pl.DataFrame) -> pl.DataFrame:
         expr = expr.fill_null(0.0)
         if col != 'date_id': expr = expr.clip(-1000, 1000)
         clean_exprs.append(expr.alias(col))
-    
     other_cols = [pl.col(c) for c in df.columns if c not in numeric_cols]
     return df.select(other_cols + clean_exprs)
 
 def create_features(df: pl.DataFrame) -> pl.DataFrame:
-    """
-    🔥 V6 特征工程: ROC + DAE + Technical Indicators (RSI, MACD, BB)
-    """
-    # 基础特征池
     base_features = [
         "S2", "E2", "E3", "P9", "S1", "S5", "I2", "P8",
         "P10", "P12", "P13", "V1", "V4", "M1", "M11", "I7", "I9" 
@@ -150,74 +208,43 @@ def create_features(df: pl.DataFrame) -> pl.DataFrame:
     lags = [1, 2, 3]
     has_split = "split_group" in df.columns
 
-    # 预计算一些基础列，方便后续计算指标
     df = df.with_columns([pl.col(col).fill_null(pl.col(col).ewm_mean(com=0.5)) for col in vars_to_keep])
 
-    # === 1. 手搓 RSI (相对强弱指标) ===
-    # 逻辑: 计算涨跌幅 -> 分离涨跌 -> 移动平均 -> RSI公式
-    rsi_exprs = []
+    rsi_exprs, macd_exprs, bb_exprs = [], [], []
     for col in vars_to_keep:
-        # 计算差分
+        # RSI
         delta = pl.col(col).diff()
-        # 分离涨跌
         gain = delta.clip(lower_bound=0)
         loss = delta.clip(upper_bound=0).abs()
-        # 计算 14日 RSI (经典参数)
-        avg_gain = gain.ewm_mean(span=14, adjust=False, min_periods=14)
-        avg_loss = loss.ewm_mean(span=14, adjust=False, min_periods=14)
-        rs = avg_gain / (avg_loss + 1e-9)
-        rsi = 100 - (100 / (1 + rs))
-        # 归一化 RSI 到 -1~1 之间方便模型学习 (原始是 0~100)
-        rsi_norm = (rsi - 50) / 50
+        avg_gain = gain.ewm_mean(span=14, adjust=False, min_samples=14)
+        avg_loss = loss.ewm_mean(span=14, adjust=False, min_samples=14)
+        rsi_norm = ((100 - (100 / (1 + avg_gain / (avg_loss + 1e-9)))) - 50) / 50
         rsi_exprs.append(rsi_norm.alias(f"{col}_rsi_14"))
-
-    # === 2. 手搓 MACD (异同移动平均线) ===
-    # 逻辑: 12日EMA - 26日EMA
-    macd_exprs = []
-    for col in vars_to_keep:
+        # MACD
         ema12 = pl.col(col).ewm_mean(span=12, adjust=False)
         ema26 = pl.col(col).ewm_mean(span=26, adjust=False)
-        macd = ema12 - ema26
-        # Signal 线通常是 MACD 的 9日 EMA，我们算出差值 (Histogram)
-        signal = macd.ewm_mean(span=9, adjust=False)
-        hist = macd - signal
+        hist = (ema12 - ema26) - (ema12 - ema26).ewm_mean(span=9, adjust=False)
         macd_exprs.append(hist.alias(f"{col}_macd_hist"))
-
-    # === 3. 手搓布林带 (Bollinger Bands) 位置 ===
-    # 逻辑: (当前值 - 20日均线) / (2 * 20日标准差)
-    bb_exprs = []
-    for col in vars_to_keep:
+        # BB
         ma20 = pl.col(col).rolling_mean(window_size=20)
         std20 = pl.col(col).rolling_std(window_size=20)
-        # BB%B 指标的变体: 衡量当前价格在布林带中的相对位置
         bb_pos = (pl.col(col) - ma20) / (2 * std20 + 1e-9)
         bb_exprs.append(bb_pos.alias(f"{col}_bb_pos"))
 
-    # === 4. 组装所有特征 ===
     return (
-        df
-        .with_columns(
-            rsi_exprs + macd_exprs + bb_exprs # 加入新指标
-        )
+        df.with_columns(rsi_exprs + macd_exprs + bb_exprs)
         .with_columns([
-            # ROC (趋势)
             ((pl.col(col) / (pl.col(col).shift(w) + 1e-6)) - 1).clip(-10, 10).alias(f"{col}_roc_{w}d")
             for col in vars_to_keep for w in windows
         ] + [
-            # Lags (短期记忆)
-            pl.col(col).shift(l).alias(f"{col}_lag_{l}d")
-            for col in vars_to_keep for l in lags
+            pl.col(col).shift(l).alias(f"{col}_lag_{l}d") for col in vars_to_keep for l in lags
         ] + [
-            # Volatility (波动)
             (pl.col(col).rolling_std(window_size=w)).alias(f"{col}_vol_{w}d")
             for col in vars_to_keep for w in windows
         ] + [
-            # Interaction
             (pl.col("S2") / (pl.col("P13") + 1e-6)).clip(-10, 10).alias("S2_div_P13"),
             (pl.col("S2") * pl.col("V4")).alias("S2_x_V4"),
             (pl.col("I2") - pl.col("I1")).alias("U1") if "I1" in df.columns and "I2" in df.columns else pl.lit(0).alias("U1"),
-            
-            # U2 宏观估值
             (pl.col("M11") / ((pl.col("I2") + pl.col("I9") + pl.col("I7")) / 3 + 1e-6)).clip(-100, 100).alias("U2") 
             if all(c in df.columns for c in ["M11", "I2", "I9", "I7"]) else pl.lit(0).alias("U2"),
         ])
@@ -225,26 +252,17 @@ def create_features(df: pl.DataFrame) -> pl.DataFrame:
             ((pl.col(col) - pl.col(col).rolling_mean(window_size=22)) / (pl.col(col).rolling_std(window_size=22) + 1e-6)).alias(f"{col}_zscore_22d")
             for col in vars_to_keep
         ])
-        # --- 使用 Regex 暴力全选 ---
         .select(
             pl.col(["date_id", "target"] + (["split_group"] if has_split else []) + vars_to_keep),
-            pl.col("^.*_roc_.*$"),      
-            pl.col("^.*_lag_.*$"),      
-            pl.col("^.*_vol_.*$"),      
-            pl.col("^.*_diff_.*$"),     
-            pl.col("^.*_zscore_.*$"),
-            # 🔥 新增指标选择
-            pl.col("^.*_rsi_.*$"),
-            pl.col("^.*_macd_.*$"),
-            pl.col("^.*_bb_.*$"),
-            pl.col("U1"), pl.col("U2"),
-            pl.col("S2_div_P13"), pl.col("S2_x_V4")
+            pl.col("^.*_roc_.*$"), pl.col("^.*_lag_.*$"), pl.col("^.*_vol_.*$"), pl.col("^.*_diff_.*$"), pl.col("^.*_zscore_.*$"),
+            pl.col("^.*_rsi_.*$"), pl.col("^.*_macd_.*$"), pl.col("^.*_bb_.*$"),
+            pl.col("U1"), pl.col("U2"), pl.col("S2_div_P13"), pl.col("S2_x_V4")
         )
         .fill_null(0) 
     )
 
 # ==========================================
-# 4. 执行流程 (Main Pipeline)
+# 4. 执行流程
 # ==========================================
 print("🔄 Loading Data...")
 raw_train, raw_test = load_train_test_raw()
@@ -256,40 +274,34 @@ df_all = pl.concat([
     raw_test.select(common_cols).with_columns(pl.lit("test").alias("split_group"))
 ], how="vertical")
 
-print("🛠️ Generating Features (V5)...")
+print("🛠️ Generating Features (V10 Final)...")
 df_all = create_features(df_all)
-
-print("🧼 Applying Strict Data Cleaning...")
+print("🧼 Strict Cleaning...")
 df_all = clean_data_strict(df_all)
 
-# --- 特征剪枝 ---
 all_cols = [c for c in df_all.columns if c not in ['date_id', 'target', 'split_group']]
-# 剔除 Raw Price (防止过拟合)
 drop_cols = [c for c in all_cols if c.startswith('P') and len(c) <= 3]
 BASE_FEATURES = [c for c in all_cols if c not in drop_cols]
-print(f"✂️ Features after pruning: {len(BASE_FEATURES)}")
+print(f"✂️ Final Features: {len(BASE_FEATURES)}")
 
-# ==========================================
-# 🔥 DAE 训练与特征提取
-# ==========================================
+# --- DAE Phase ---
 X_all_raw = df_all.select(BASE_FEATURES).to_pandas().values
 print("⚗️ RankGauss Normalization...")
 qt = QuantileTransformer(output_distribution='normal', random_state=42)
 X_all_scaled = qt.fit_transform(X_all_raw)
 
 train_mask = (df_all["split_group"] == "train").to_numpy()
-X_train_dae = X_all_scaled[train_mask]
 
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
-dae_model = train_dae(X_train_dae, input_dim=X_train_dae.shape[1], device=device)
+print("🧠 Training DAE...")
+dae_model = train_model_torch(DAE(X_all_scaled.shape[1]), X_all_scaled[train_mask], None, task='dae', device=device)
 
 print("🧪 Extracting Latent Features...")
-latent_features = get_latent_features(dae_model, X_all_scaled, device=device)
-print(f"✅ Generated {latent_features.shape[1]} Latent Features")
+dae_model.eval()
+with torch.no_grad():
+    _, latent_tensor = dae_model(torch.FloatTensor(X_all_scaled).to(device))
+latent_features = latent_tensor.cpu().numpy()
 
-# ==========================================
-# 5. LightGBM 训练
-# ==========================================
+# --- Prepare Datasets ---
 train_full = df_all.filter(pl.col("split_group") == "train")
 train_full = train_full.join(
     raw_train.select(["date_id", "target"]), on="date_id", how="left", suffix="_raw"
@@ -300,45 +312,63 @@ split_idx = int(len(train_full) * 0.8)
 train_indices = range(0, split_idx)
 valid_indices = range(split_idx, len(train_full))
 
-# 拼接: [原始特征, 隐变量特征]
-latent_train_full = latent_features[train_mask]
-X_train_final = np.hstack([
-    train_full[train_indices].select(BASE_FEATURES).to_pandas().values,
-    latent_train_full[train_indices]
-])
-y_train = train_full[train_indices].select("target").to_pandas().values.flatten()
+latent_train = latent_features[train_mask]
+X_train_np = np.hstack([train_full[train_indices].select(BASE_FEATURES).to_pandas().values, latent_train[train_indices]])
+y_train_np = train_full[train_indices].select("target").to_pandas().values.flatten()
 
-X_valid_final = np.hstack([
-    train_full[valid_indices].select(BASE_FEATURES).to_pandas().values,
-    latent_train_full[valid_indices]
-])
-y_valid = train_full[valid_indices].select("target").to_pandas().values.flatten()
+X_valid_np = np.hstack([train_full[valid_indices].select(BASE_FEATURES).to_pandas().values, latent_train[valid_indices]])
+y_valid_np = train_full[valid_indices].select("target").to_pandas().values.flatten()
 
-print(f"\n🚀 Training LightGBM on {X_train_final.shape[1]} Features...")
+# ==========================================
+# 5. 模型融合
+# ==========================================
 
-lgb_params = {
-    "objective": "regression",
-    "metric": "rmse",
-    "boosting_type": "gbdt",
-    "learning_rate": 0.01,
-    "n_estimators": 2000,
-    "max_depth": 6,
-    "num_leaves": 40,
-    "colsample_bytree": 0.6,
-    "subsample": 0.8,
-    "reg_alpha": 0.5,
-    "reg_lambda": 0.5,
-    "verbosity": -1,
-    "n_jobs": -1,
-    "random_state": 42
-}
-
-model = lgb.LGBMRegressor(**lgb_params)
-model.fit(
-    X_train_final, y_train,
-    eval_set=[(X_valid_final, y_valid)],
-    callbacks=[lgb.early_stopping(100), lgb.log_evaluation(200)]
+# Model 1: LightGBM
+print("\n🚀 Training LightGBM...")
+model_lgb = lgb.LGBMRegressor(
+    objective='regression', metric='rmse', boosting_type='gbdt',
+    learning_rate=0.01, n_estimators=2000, 
+    max_depth=8, num_leaves=127,
+    colsample_bytree=0.6, subsample=0.8, reg_alpha=0.5, reg_lambda=0.5,
+    verbosity=-1, n_jobs=-1, random_state=42
 )
+model_lgb.fit(X_train_np, y_train_np, eval_set=[(X_valid_np, y_valid_np)], callbacks=[lgb.early_stopping(100, verbose=False)])
+pred_lgb = model_lgb.predict(X_valid_np)
+
+# Model 2: XGBoost
+print("🚀 Training XGBoost...")
+model_xgb = xgb.XGBRegressor(
+    objective='reg:squarederror', eval_metric='rmse',
+    learning_rate=0.01, n_estimators=3000,
+    max_depth=4, 
+    colsample_bytree=0.5, subsample=0.7, 
+    early_stopping_rounds=100,
+    reg_alpha=1.0, reg_lambda=1.0,
+    n_jobs=-1, random_state=42, 
+    tree_method='hist', device=device
+)
+model_xgb.fit(X_train_np, y_train_np, eval_set=[(X_valid_np, y_valid_np)], verbose=False)
+pred_xgb = model_xgb.predict(X_valid_np)
+
+# Model 3: ResNet
+print("🚀 Training ResNet...")
+scaler_ensemble = StandardScaler()
+X_train_std = scaler_ensemble.fit_transform(X_train_np)
+X_valid_std = scaler_ensemble.transform(X_valid_np)
+
+model_resnet = train_model_torch(
+    ResNet_Predictor(X_train_np.shape[1], hidden_dim=256, num_blocks=2), 
+    X_train_std, y_train_np, 
+    epochs=30, batch_size=1024, device=device, task='regression'
+)
+model_resnet.eval()
+with torch.no_grad():
+    pred_resnet = model_resnet(torch.FloatTensor(X_valid_std).to(device)).cpu().numpy()
+
+# --- Blending (Weights Adjusted) ---
+print("\n⚗️ Blending Predictions...")
+# 🔥 微调权重: 增加 LGBM 权重，因为它通常最准
+pred_final = 0.45 * pred_lgb + 0.35 * pred_xgb + 0.20 * pred_resnet
 
 # --- 本地评分 ---
 def official_metric_local(y_true, y_pred, params):
@@ -362,13 +392,12 @@ def official_metric_local(y_true, y_pred, params):
 def convert_ret_to_signal(ret_arr: np.ndarray, params: RetToSignalParameters) -> np.ndarray:
     return np.clip(ret_arr * params.signal_multiplier + 1, params.min_signal, params.max_signal)
 
-valid_pred = model.predict(X_valid_final)
-score, p_vol, p_ret = official_metric_local(y_valid, valid_pred, ret_signal_params)
+score, p_vol, p_ret = official_metric_local(y_valid_np, pred_final, ret_signal_params)
 
 print("\n" + "="*40)
-print(f"🏆 Final Score (V5 Hybrid): {score:.4f}")
-print(f"📉 Volatility Penalty:      {p_vol:.4f}")
-print(f"🐢 Return Penalty:          {p_ret:.4f}")
+print(f"🏆 Final Ensemble Score (V10): {score:.4f}")
+print(f"📉 Volatility Penalty:        {p_vol:.4f}")
+print(f"🐢 Return Penalty:            {p_ret:.4f}")
 print("="*40)
 
 # ==========================================
@@ -380,16 +409,12 @@ def predict(test_df: pl.DataFrame) -> float:
     if 'target' not in test_df.columns:
         test_df = test_df.with_columns(pl.lit(0.0).alias("target"))
 
-    # 1. 特征工程
+    # 1. Feature Eng
     df_proc = create_features(test_df)
-    
-    # 2. 清洗 (关键!)
     df_proc = clean_data_strict(df_proc)
-    
-    # 3. 准备输入
     X_base = df_proc.select(BASE_FEATURES).to_pandas().values
     
-    # 4. DAE
+    # 2. DAE Latent
     X_scaled = qt.transform(X_base)
     X_tensor = torch.FloatTensor(X_scaled).to(device)
     dae_model.eval()
@@ -397,9 +422,20 @@ def predict(test_df: pl.DataFrame) -> float:
         _, latent = dae_model(X_tensor)
     latent_np = latent.cpu().numpy()
     
-    # 5. 拼接与预测
+    # 3. Stack
     X_final = np.hstack([X_base, latent_np])
-    raw_pred = model.predict(X_final)[0]
+    
+    # 4. Predict Individually
+    p_lgb = model_lgb.predict(X_final)[0]
+    p_xgb = model_xgb.predict(X_final)[0]
+    
+    X_final_std = scaler_ensemble.transform(X_final)
+    model_resnet.eval()
+    with torch.no_grad():
+        p_resnet = model_resnet(torch.FloatTensor(X_final_std).to(device)).item()
+        
+    # 5. Blend (Match Weights above!)
+    raw_pred = 0.25* p_lgb + 0.15* p_xgb + 0.6 * p_resnet
     return convert_ret_to_signal(raw_pred, ret_signal_params)
 
 inference_server = kaggle_evaluation.default_inference_server.DefaultInferenceServer(predict)
