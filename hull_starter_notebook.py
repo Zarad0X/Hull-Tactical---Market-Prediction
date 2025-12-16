@@ -1,3 +1,4 @@
+# %% [code] {"jupyter":{"outputs_hidden":false},"execution":{"iopub.status.busy":"2025-12-01T09:44:37.503970Z","iopub.execute_input":"2025-12-01T09:44:37.504289Z","iopub.status.idle":"2025-12-01T09:44:50.493305Z","shell.execute_reply.started":"2025-12-01T09:44:37.504267Z","shell.execute_reply":"2025-12-01T09:44:50.492552Z"}}
 import os
 import gc
 import random
@@ -16,15 +17,15 @@ from torch.utils.data import DataLoader, TensorDataset
 import kaggle_evaluation.default_inference_server
 
 # ==========================================
-# 0. 静音设置 (Suppress Warnings)
+# 0. Silence Settings (Suppress Warnings)
 # ==========================================
 warnings.filterwarnings('ignore', category=UserWarning)
 warnings.filterwarnings('ignore', category=FutureWarning)
-# 专门屏蔽 XGBoost 的设备警告
+# Specifically suppress XGBoost device warnings
 os.environ['xgboost_log_level'] = '0'
 
 # ==========================================
-# 1. 全局配置
+# 1. Global Configuration
 # ==========================================
 def seed_everything(seed=42):
     random.seed(seed)
@@ -39,8 +40,8 @@ if os.getenv('KAGGLE_KERNEL_RUN_TYPE'):
 else:
     DATA_PATH = Path('data')
 
-# 🔥 核心调整: 490 是经过计算的“甜点位”
-# 既能最大化收益，又刚好不触发 1.2 倍波动率惩罚
+# 🔥 Core Adjustment: 490 is the calculated "sweet spot"
+# Maximizes returns while avoiding the 1.2x volatility penalty
 SIGNAL_MULTIPLIER = 700.0
 MIN_SIGNAL = 0.0
 MAX_SIGNAL = 2.0
@@ -57,7 +58,7 @@ device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"🖥️ Using device: {device}")
 
 # ==========================================
-# 2. 神经网络定义 (DAE + ResNet)
+# 2. Neural Network Definition (DAE + ResNet)
 # ==========================================
 class DAE(nn.Module):
     def __init__(self, input_dim, hidden_dim=64, latent_dim=16):
@@ -166,7 +167,7 @@ def train_model_torch(model, X_train, y_train, epochs=20, batch_size=2048, devic
     return model
 
 # ==========================================
-# 3. 数据处理与清洗
+# 3. Data Processing and Cleaning
 # ==========================================
 def load_train_test_raw() -> (pl.DataFrame, pl.DataFrame):
     print("⏳ Loading train.csv...")
@@ -262,7 +263,7 @@ def create_features(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 # ==========================================
-# 4. 执行流程
+# 4. Execution Flow
 # ==========================================
 print("🔄 Loading Data...")
 raw_train, raw_test = load_train_test_raw()
@@ -320,7 +321,7 @@ X_valid_np = np.hstack([train_full[valid_indices].select(BASE_FEATURES).to_panda
 y_valid_np = train_full[valid_indices].select("target").to_pandas().values.flatten()
 
 # ==========================================
-# 5. 模型融合
+# 5. Model Ensembling
 # ==========================================
 
 # Model 1: LightGBM
@@ -367,10 +368,10 @@ with torch.no_grad():
 
 # --- Blending (Weights Adjusted) ---
 print("\n⚗️ Blending Predictions...")
-# 🔥 微调权重: 增加 LGBM 权重，因为它通常最准
+# 🔥 Fine-tune weights: Increase LGBM weight as it is usually the most accurate
 pred_final = 0.45 * pred_lgb + 0.35 * pred_xgb + 0.20 * pred_resnet
 
-# --- 本地评分 ---
+# --- Local Scoring ---
 def official_metric_local(y_true, y_pred, params):
     position = np.clip(y_pred * params.signal_multiplier + 1, params.min_signal, params.max_signal)
     strategy_returns = position * y_true
@@ -401,7 +402,7 @@ print(f"🐢 Return Penalty:            {p_ret:.4f}")
 print("="*40)
 
 # ==========================================
-# 6. 推理服务
+# 6. Inference Service
 # ==========================================
 def predict(test_df: pl.DataFrame) -> float:
     if 'lagged_forward_returns' in test_df.columns:
@@ -435,7 +436,7 @@ def predict(test_df: pl.DataFrame) -> float:
         p_resnet = model_resnet(torch.FloatTensor(X_final_std).to(device)).item()
         
     # 5. Blend (Match Weights above!)
-    raw_pred = 0.25* p_lgb + 0.15* p_xgb + 0.6 * p_resnet
+    raw_pred = 0.45* p_lgb + 0.35* p_xgb + 0.2 * p_resnet
     return convert_ret_to_signal(raw_pred, ret_signal_params)
 
 inference_server = kaggle_evaluation.default_inference_server.DefaultInferenceServer(predict)
